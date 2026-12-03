@@ -256,6 +256,10 @@ def unwrap_report_rows(payload):
             else:
                 report(path + ' / scalar')
     describe(payload, 'JSON')
+    # A successfully downloaded FINISHED report can be an empty object.
+    if not payload:
+        report('Empty report JSON object: no data rows.')
+        return []
     # Accept only an explicit, unambiguous row array in a simple envelope.
     # Unexpected metadata, errors, or alternate shapes remain failures.
     for key in ('data', 'rows'):
