@@ -349,12 +349,23 @@ def unwrap_report_rows(payload, account_id, level, granularity, since, until):
                 raise ExportError('Invalid entity report rows.')
             for row in value:
                 normalized = {k.strip().upper(): v for k, v in row.items()}
-                if not set(METRICS).issubset(normalized):
+                if len(normalized) != len(row):
+                    raise ExportError('Duplicate report column.')
+                missing = set(METRICS) - normalized.keys()
+                if level == 'PIN_PROMOTION':
+                    if not (set(METRICS) & normalized.keys()):
+                        raise ExportError('Ad report contains no requested metrics.')
+                    if not all(isinstance(normalized.get(k), str) and normalized[k].strip() for k in AD_FIELDS):
+                        raise ExportError('Invalid advertising hierarchy.')
+                    for metric in sorted(missing):
+                        report('Ad metric omitted: ' + metric)
+                        normalized[metric] = 0
+                elif missing:
                     raise ExportError('Entity report omitted requested metrics.')
                 id_fields = ('ADVERTISER_ID',) if level == 'ADVERTISER' else ('AD_ID', 'PIN_PROMOTION_ID')
                 if any(k in normalized and str(normalized[k]) != entity for k in id_fields):
                     raise ExportError('Inconsistent report entity ID.')
-                rows.append(row)
+                rows.append(normalized)
         report('Entity ID report envelope recognized.')
         return rows
     raise ExportError('Unexpected report JSON structure.')
@@ -677,7 +688,7 @@ def sort_rows(rows):
 
 def main():
     report('=== Start Pinterest Export ===')
-    report('Build: pinterest-daily-v3')
+    report('Build: pinterest-ad-v4')
     p, account_id, sheet_id, google = load_secret()
     book = connect_spreadsheet(sheet_id, google)
     lease = acquire_lease(book, DEFAULT_WORKSHEET_NAME)
