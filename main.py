@@ -223,6 +223,49 @@ def date_to_sheet_serial(value):
 # ============================================================
 # Pinterest 非同期レポート
 # ============================================================
+def unwrap_report_rows(payload):
+    # Never print arbitrary keys or values from a remote report.
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        raise ExportError('Unexpected report JSON structure.')
+    report('Report JSON root: object.')
+    known = ('data', 'rows', 'report', 'results', 'items', 'columns',
+             'metrics', 'metadata', 'column_names', 'records', 'error',
+             'code', 'message', 'status', 'report_data', 'reportData',
+             'headers', 'schema', 'total_count', 'row_count', 'bookmark')
+    def describe(obj, prefix, depth=0):
+        report(prefix + f' / object keys: {len(obj)}')
+        report(prefix + f' / unknown keys: {sum(k not in known for k in obj)}')
+        for key in known:
+            if key not in obj:
+                continue
+            value = obj[key]
+            path = prefix + '.' + key
+            if isinstance(value, list):
+                report(path + f' / array count: {len(value)}')
+                if value:
+                    report(path + (' / first item: object' if isinstance(value[0], dict)
+                                   else ' / first item: array' if isinstance(value[0], list)
+                                   else ' / first item: scalar'))
+            elif isinstance(value, dict):
+                if depth < 2:
+                    describe(value, path, depth + 1)
+                else:
+                    report(path + ' / object')
+            else:
+                report(path + ' / scalar')
+    describe(payload, 'JSON')
+    # Accept only an explicit, unambiguous row array in a simple envelope.
+    # Unexpected metadata, errors, or alternate shapes remain failures.
+    for key in ('data', 'rows'):
+        if set(payload) == {key} and isinstance(payload[key], list):
+            if all(isinstance(row, dict) for row in payload[key]):
+                report('Report JSON row envelope recognized: ' + key + '.')
+                return payload[key]
+    raise ExportError('Unexpected report JSON structure.')
+
+
 def download_report(session, url, token):
     # Signed download URL is separate from the fixed Pinterest API endpoint.
     # Never attach OAuth credentials, never follow redirects or log the URL.
@@ -241,10 +284,7 @@ def download_report(session, url, token):
         payload = response.json()
     except ValueError:
         raise ExportError('Invalid report JSON.') from None
-    # Accept only an explicit array, never infer an empty report from a missing key.
-    if not isinstance(payload, list):
-        report('Report JSON root: object.' if isinstance(payload, dict) else 'Report JSON root: unsupported.')
-        raise ExportError('Unexpected report JSON structure.')
+    payload = unwrap_report_rows(payload)
     if not all(isinstance(row, dict) for row in payload):
         raise ExportError('Invalid report JSON row.')
     rows = []
