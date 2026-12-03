@@ -223,7 +223,7 @@ def date_to_sheet_serial(value):
 # ============================================================
 # Pinterest 非同期レポート
 # ============================================================
-def unwrap_report_rows(payload):
+def unwrap_report_rows(payload, account_id, level):
     # Never print arbitrary keys or values from a remote report.
     if isinstance(payload, list):
         return payload
@@ -267,10 +267,50 @@ def unwrap_report_rows(payload):
             if all(isinstance(row, dict) for row in payload[key]):
                 report('Report JSON row envelope recognized: ' + key + '.')
                 return payload[key]
+    # Some report shapes group rows by entity ID. Accept only explicit
+    # numeric identifiers and row objects; never flatten arbitrary metadata.
+    numeric_keys = all(re.fullmatch(r'[0-9]{1,18}', k) for k in payload)
+    report('JSON root keys numeric: ' + ('yes' if numeric_keys else 'no'))
+    report('JSON root matches requested account: ' + ('yes' if set(payload) == {account_id} else 'no'))
+    fields = set(METRICS + AD_FIELDS + ['DATE', 'DAY', 'ADVERTISER_ID', 'AD_ID', 'PIN_PROMOTION_ID', 'CAMPAIGN_ID', 'AD_GROUP_ID'])
+    def shape(value, depth=0):
+        if depth > 3:
+            return
+        prefix = 'JSON nested level ' + str(depth)
+        if isinstance(value, dict):
+            report(prefix + f' / object keys: {len(value)}')
+            report(prefix + f' / recognized fields: {sum(k.strip().upper() in fields for k in value)}')
+            report(prefix + f' / numeric keys: {sum(bool(re.fullmatch(r"[0-9]{1,18}", k)) for k in value)}')
+            if value and not any(k.strip().upper() in fields for k in value):
+                shape(next(iter(value.values())), depth+1)
+        elif isinstance(value, list):
+            report(prefix + f' / array count: {len(value)}')
+            if value:
+                shape(value[0], depth+1)
+        else:
+            report(prefix + ' / scalar')
+    shape(next(iter(payload.values())))
+    if numeric_keys and (level == 'PIN_PROMOTION' or set(payload) == {account_id}):
+        rows = []
+        for entity, value in payload.items():
+            if isinstance(value, dict):
+                value = [value]
+            if not isinstance(value, list) or not value or not all(isinstance(row, dict) for row in value):
+                raise ExportError('Invalid entity report rows.')
+            for row in value:
+                normalized = {k.strip().upper(): v for k, v in row.items()}
+                if not set(METRICS).issubset(normalized):
+                    raise ExportError('Entity report omitted requested metrics.')
+                id_fields = ('ADVERTISER_ID',) if level == 'ADVERTISER' else ('AD_ID', 'PIN_PROMOTION_ID')
+                if any(k in normalized and str(normalized[k]) != entity for k in id_fields):
+                    raise ExportError('Inconsistent report entity ID.')
+                rows.append(row)
+        report('Entity ID report envelope recognized.')
+        return rows
     raise ExportError('Unexpected report JSON structure.')
 
 
-def download_report(session, url, token):
+def download_report(session, url, token, account_id, level):
     # Signed download URL is separate from the fixed Pinterest API endpoint.
     # Never attach OAuth credentials, never follow redirects or log the URL.
     if not isinstance(url, str) or token in unquote(url):
@@ -288,7 +328,7 @@ def download_report(session, url, token):
         payload = response.json()
     except ValueError:
         raise ExportError('Invalid report JSON.') from None
-    payload = unwrap_report_rows(payload)
+    payload = unwrap_report_rows(payload, account_id, level)
     if not all(isinstance(row, dict) for row in payload):
         raise ExportError('Invalid report JSON row.')
     rows = []
@@ -326,7 +366,7 @@ def fetch_pinterest_report(session, account_id, token, since, until, level, gran
         status = result.get('report_status')
         if status == 'FINISHED':
             report('Pinterest report download.')
-            rows = download_report(session, result.get('url'), token)
+            rows = download_report(session, result.get('url'), token, account_id, level)
             report(f'JSON data row count: {len(rows)}')
             required = set(columns) | ({'DATE'} if granularity == 'DAY' else set())
             if rows:
