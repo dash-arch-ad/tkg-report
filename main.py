@@ -288,6 +288,14 @@ def fetch_pinterest_report(session, account_id, token, since, until, level, gran
             fields, rows = download_report(session, result.get('url'), token)
             required = set(columns) | ({'DATE'} if granularity == 'DAY' else set())
             if not required.issubset(fields):
+                # Only names defined in this source are eligible for diagnostics.
+                # Never log CSV headers or cell values supplied by the API.
+                known = set(METRICS + AD_FIELDS + ['DATE', 'DAY'])
+                for column in sorted(required):
+                    report('Expected column: ' + column + (' / present' if column in fields else ' / missing'))
+                report(f'CSV column count: {len(fields)}')
+                report(f'CSV unrecognized column count: {sum(field not in known for field in fields)}')
+                report(f'CSV data row count: {len(rows)}')
                 raise ExportError('Report omitted requested columns.')
             if any(None in row or any(value is None for value in row.values()) for row in rows):
                 raise ExportError('Invalid report CSV row.')
