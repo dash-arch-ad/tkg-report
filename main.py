@@ -240,76 +240,24 @@ def unwrap_report_rows(payload, account_id, level, granularity, since, until):
         return payload
     if not isinstance(payload, dict):
         raise ExportError('Unexpected report JSON structure.')
-    report('Report JSON root: object.')
-    known = ('data', 'rows', 'report', 'results', 'items', 'columns',
-             'metrics', 'metadata', 'column_names', 'records', 'error',
-             'code', 'message', 'status', 'report_data', 'reportData',
-             'headers', 'schema', 'total_count', 'row_count', 'bookmark')
-    def describe(obj, prefix, depth=0):
-        report(prefix + f' / object keys: {len(obj)}')
-        report(prefix + f' / unknown keys: {sum(k not in known for k in obj)}')
-        for key in known:
-            if key not in obj:
-                continue
-            value = obj[key]
-            path = prefix + '.' + key
-            if isinstance(value, list):
-                report(path + f' / array count: {len(value)}')
-                if value:
-                    report(path + (' / first item: object' if isinstance(value[0], dict)
-                                   else ' / first item: array' if isinstance(value[0], list)
-                                   else ' / first item: scalar'))
-            elif isinstance(value, dict):
-                if depth < 2:
-                    describe(value, path, depth + 1)
-                else:
-                    report(path + ' / object')
-            else:
-                report(path + ' / scalar')
-    describe(payload, 'JSON')
     # A successfully downloaded FINISHED report can be an empty object.
     if not payload:
-        report('Empty report JSON object: no data rows.')
         return []
     # Accept only an explicit, unambiguous row array in a simple envelope.
     # Unexpected metadata, errors, or alternate shapes remain failures.
     for key in ('data', 'rows'):
         if set(payload) == {key} and isinstance(payload[key], list):
             if all(isinstance(row, dict) for row in payload[key]):
-                report('Report JSON row envelope recognized: ' + key + '.')
                 return payload[key]
     # Some report shapes group rows by entity ID. Accept only explicit
     # numeric identifiers and row objects; never flatten arbitrary metadata.
     numeric_keys = all(re.fullmatch(r'[0-9]{1,18}', k) for k in payload)
-    report('JSON root keys numeric: ' + ('yes' if numeric_keys else 'no'))
-    report('JSON root matches requested account: ' + ('yes' if set(payload) == {account_id} else 'no'))
-    fields = set(METRICS + AD_FIELDS + ['DATE', 'DAY', 'ADVERTISER_ID', 'AD_ID', 'PIN_PROMOTION_ID', 'CAMPAIGN_ID', 'AD_GROUP_ID'])
-    def shape(value, depth=0):
-        if depth > 3:
-            return
-        prefix = 'JSON nested level ' + str(depth)
-        if isinstance(value, dict):
-            report(prefix + f' / object keys: {len(value)}')
-            report(prefix + f' / recognized fields: {sum(k.strip().upper() in fields for k in value)}')
-            report(prefix + f' / numeric keys: {sum(bool(re.fullmatch(r"[0-9]{1,18}", k)) for k in value)}')
-            if value and not any(k.strip().upper() in fields for k in value):
-                shape(next(iter(value.values())), depth+1)
-        elif isinstance(value, list):
-            report(prefix + f' / array count: {len(value)}')
-            if value:
-                shape(value[0], depth+1)
-        else:
-            report(prefix + ' / scalar')
-    shape(next(iter(payload.values())))
     if granularity == 'DAY' and level == 'ADVERTISER':
         rows = []
         for key, value in payload.items():
             try:
                 day = parse_report_day(key)
             except (TypeError, ValueError):
-                report('Daily key begins with ISO date: ' + ('yes' if re.match(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}', key) else 'no'))
-                report('Daily key length: ' + str(len(key)))
-                report('Daily key format: ' + ''.join('D' if c.isascii() and c.isdigit() else c if c in '-/: .TZ+_' else 'X' for c in key[:64]))
                 raise ExportError('Invalid daily report envelope date.') from None
             if not since <= day <= until:
                 raise ExportError('Daily report envelope date outside requested period.')
@@ -326,9 +274,6 @@ def unwrap_report_rows(payload, account_id, level, granularity, since, until):
             if 'ADVERTISER_ID' in row and str(row['ADVERTISER_ID']) != account_id:
                 raise ExportError('Inconsistent report entity ID.')
             missing = set(METRICS) - row.keys()
-            for metric in sorted(METRICS):
-                if metric in missing:
-                    report('Daily metric omitted: ' + metric)
             # The sparse daily response may omit metrics without values.
             if not (set(METRICS) & row.keys()):
                 raise ExportError('Daily report contains no requested metrics.')
@@ -338,7 +283,6 @@ def unwrap_report_rows(payload, account_id, level, granularity, since, until):
             if 'DAY' in row:
                 row['DAY'] = day.isoformat()
             rows.append(row)
-        report('Date-keyed daily report envelope recognized.')
         return rows
     if numeric_keys and (level == 'PIN_PROMOTION' or set(payload) == {account_id}):
         rows = []
@@ -358,7 +302,6 @@ def unwrap_report_rows(payload, account_id, level, granularity, since, until):
                     if not all(isinstance(normalized.get(k), str) and normalized[k].strip() for k in AD_FIELDS):
                         raise ExportError('Invalid advertising hierarchy.')
                     for metric in sorted(missing):
-                        report('Ad metric omitted: ' + metric)
                         normalized[metric] = 0
                 elif missing:
                     raise ExportError('Entity report omitted requested metrics.')
@@ -366,7 +309,6 @@ def unwrap_report_rows(payload, account_id, level, granularity, since, until):
                 if any(k in normalized and str(normalized[k]) != entity for k in id_fields):
                     raise ExportError('Inconsistent report entity ID.')
                 rows.append(normalized)
-        report('Entity ID report envelope recognized.')
         return rows
     raise ExportError('Unexpected report JSON structure.')
 
@@ -412,29 +354,22 @@ def fetch_pinterest_report(session, account_id, token, since, until, level, gran
             'click_window_days': 7, 'view_window_days': 1, 'engagement_window_days': 0,
             'conversion_report_time': 'TIME_OF_CONVERSION',
             'reporting_timezone': 'PINTEREST_TIME_ZONE', 'report_format': 'JSON'}
-    report('Pinterest report creation: ' + ('ad' if level == 'PIN_PROMOTION' else 'day' if granularity == 'DAY' else 'month') + f' / {since.isoformat()} to {until.isoformat()}')
     created = json_response(request(session, 'POST', endpoint, headers=headers, json=body))
-    report('Pinterest report creation succeeded.')
     if not isinstance(created, dict):
         raise ExportError('Invalid report creation response.')
     cursor = reject_credential_cursor(created.get('token'), [token])
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
-        report('Pinterest report status check.')
         result = json_response(request(session, 'GET', endpoint, headers=headers, params={'token': cursor}))
         if not isinstance(result, dict):
             raise ExportError('Invalid report status response.')
         status = result.get('report_status')
         if status == 'FINISHED':
-            report('Pinterest report download.')
             rows = download_report(session, result.get('url'), token, account_id, level, granularity, since, until)
-            report(f'JSON data row count: {len(rows)}')
             required = set(columns) | ({'DATE'} if granularity == 'DAY' else set())
             if rows:
                 missing = {column for column in required if any(column not in row for row in rows)}
                 if missing:
-                    for column in sorted(required):
-                        report('Expected column: ' + column + (' / missing' if column in missing else ' / present'))
                     raise ExportError('Report omitted requested columns.')
             return rows
         if status not in ('IN_PROGRESS', 'PENDING', 'RUNNING'):
@@ -688,7 +623,6 @@ def sort_rows(rows):
 
 def main():
     report('=== Start Pinterest Export ===')
-    report('Build: pinterest-ad-v4')
     p, account_id, sheet_id, google = load_secret()
     book = connect_spreadsheet(sheet_id, google)
     lease = acquire_lease(book, DEFAULT_WORKSHEET_NAME)
@@ -698,12 +632,6 @@ def main():
     try:
         with new_session() as session:
             token = get_access_token(p, google, session)
-            report('Pinterest ad account timezone check.')
-            account = json_response(request(session, 'GET', f'{PINTEREST_API}/ad_accounts/{account_id}', headers={'Authorization': f'Bearer {token}'}))
-            if not isinstance(account, dict):
-                raise ExportError('Invalid Pinterest ad account response.')
-            timezone = account.get('time_zone')
-            report('Ad account timezone configured.' if isinstance(timezone, str) and timezone.strip() else 'Ad account timezone missing or not returned.')
             rows = fetch_pinterest_rows(session, account_id, token, *get_target_date_ranges())
         write_to_sheet(book, DEFAULT_WORKSHEET_NAME, sort_rows(rows), lease)
     except Exception:
