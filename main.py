@@ -257,7 +257,78 @@ def parse_report_day(value):
     raise ValueError
 
 
+def campaign_report_rows(payload, granularity, since, until):
+    rows = []
+    seen = set()
+    def append(raw, entity=None, day=None):
+        if not isinstance(raw, dict):
+            raise ExportError('Invalid campaign report row.')
+        row = {k.strip().upper(): v for k, v in raw.items()}
+        if len(row) != len(raw):
+            raise ExportError('Duplicate report column.')
+        campaign = str(row.get('CAMPAIGN_ID', entity or ''))
+        if not re.fullmatch(r'[0-9]{1,18}', campaign) or (entity is not None and campaign != entity):
+            raise ExportError('Invalid campaign report ID.')
+        name = row.get('CAMPAIGN_NAME')
+        if not isinstance(name, str) or not name.strip():
+            raise ExportError('Invalid campaign name.')
+        if granularity == 'DAY':
+            try:
+                dates = [parse_report_day(row[k]) for k in ('DATE', 'DAY') if k in row]
+                if day is None:
+                    if not dates:
+                        raise ValueError
+                    day = dates[0]
+                if any(d != day for d in dates) or not since <= day <= until:
+                    raise ValueError
+            except (ValueError, TypeError):
+                raise ExportError('Invalid campaign report date.') from None
+            row['DATE'] = day.isoformat()
+        key = (campaign, day)
+        if key in seen:
+            raise ExportError('Duplicate campaign report row.')
+        seen.add(key)
+        if not set(METRICS).intersection(row):
+            raise ExportError('Campaign report contains no requested metrics.')
+        for metric in METRICS:
+            row.setdefault(metric, 0)
+        row['CAMPAIGN_ID'] = campaign
+        rows.append(row)
+    if isinstance(payload, dict) and not payload:
+        return rows
+    if isinstance(payload, dict) and set(payload) in ({'data'}, {'rows'}):
+        payload = next(iter(payload.values()))
+    if isinstance(payload, list):
+        for raw in payload:
+            append(raw)
+        return rows
+    if not isinstance(payload, dict):
+        raise ExportError('Unexpected campaign report structure.')
+    for key, value in payload.items():
+        if re.fullmatch(r'[0-9]{1,18}', key):
+            entity, day = key, None
+        elif granularity == 'DAY':
+            try:
+                day = parse_report_day(key)
+            except (TypeError, ValueError):
+                raise ExportError('Invalid campaign report date.') from None
+            entity = None
+            if not since <= day <= until:
+                raise ExportError('Campaign report date outside requested period.')
+        else:
+            raise ExportError('Unexpected campaign report structure.')
+        if isinstance(value, dict):
+            value = [value]
+        if not isinstance(value, list) or not value:
+            raise ExportError('Invalid campaign report rows.')
+        for raw in value:
+            append(raw, entity, day)
+    return rows
+
+
 def unwrap_report_rows(payload, account_id, level, granularity, since, until):
+    if level == 'CAMPAIGN':
+        return campaign_report_rows(payload, granularity, since, until)
     # Never print arbitrary keys or values from a remote report.
     if isinstance(payload, list):
         return payload
@@ -370,7 +441,7 @@ def download_report(session, url, token, account_id, level, granularity, since, 
 
 def fetch_pinterest_report(session, account_id, token, since, until, level, granularity):
     endpoint = f'{PINTEREST_API}/ad_accounts/{account_id}/reports'
-    columns = METRICS + (AD_FIELDS if level == 'PIN_PROMOTION' else [])
+    columns = METRICS + (AD_FIELDS if level == 'PIN_PROMOTION' else ['CAMPAIGN_ID', 'CAMPAIGN_NAME'] if level == 'CAMPAIGN' else [])
     headers = {'Authorization': f'Bearer {token}'}
     body = {'start_date': since.isoformat(), 'end_date': until.isoformat(),
             'level': level, 'granularity': granularity, 'columns': columns,
@@ -428,25 +499,16 @@ def make_output_row(scope, month, metrics, day=None, names=('', '', '')):
 def fetch_pinterest_rows(session, account_id, token, seven, two, daily_since, daily_until):
     rows = []
     for period in seven:
-        data = fetch_pinterest_report(session, account_id, token, period['since'], period['until'], 'ADVERTISER', 'TOTAL')
-        if len(data) > 1:
-            raise ExportError('Unexpected account total rows.')
-        if data:
-            metrics = extract_metrics(data[0])
-            rows.append(make_output_row('month', period['month'], metrics))
+        data = fetch_pinterest_report(session, account_id, token, period['since'], period['until'], 'CAMPAIGN', 'TOTAL')
+        for item in data:
+            rows.append(make_output_row('month', period['month'], extract_metrics(item),
+                                        names=(item['CAMPAIGN_NAME'], '', '')))
     report('Month report retrieved.')
-    data = fetch_pinterest_report(session, account_id, token, daily_since, daily_until, 'ADVERTISER', 'DAY')
-    days = {}
+    data = fetch_pinterest_report(session, account_id, token, daily_since, daily_until, 'CAMPAIGN', 'DAY')
     for item in data:
-        try:
-            day = date.fromisoformat(item['DATE'])
-            if day.isoformat() != item['DATE'] or not daily_since <= day <= daily_until or day in days:
-                raise ValueError
-        except (KeyError, TypeError, ValueError):
-            raise ExportError('Invalid daily report date.') from None
-        days[day] = extract_metrics(item)
-    for day, metrics in days.items():
-        rows.append(make_output_row('day', day.replace(day=1), metrics, day))
+        day = date.fromisoformat(item['DATE'])
+        rows.append(make_output_row('day', day.replace(day=1), extract_metrics(item), day,
+                                    names=(item['CAMPAIGN_NAME'], '', '')))
     report('Day report retrieved.')
     for period in two:
         data = fetch_pinterest_report(session, account_id, token, period['since'], period['until'], 'PIN_PROMOTION', 'TOTAL')
