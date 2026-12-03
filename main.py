@@ -223,7 +223,7 @@ def date_to_sheet_serial(value):
 # ============================================================
 # Pinterest 非同期レポート
 # ============================================================
-def unwrap_report_rows(payload, account_id, level):
+def unwrap_report_rows(payload, account_id, level, granularity, since, until):
     # Never print arbitrary keys or values from a remote report.
     if isinstance(payload, list):
         return payload
@@ -290,6 +290,37 @@ def unwrap_report_rows(payload, account_id, level):
         else:
             report(prefix + ' / scalar')
     shape(next(iter(payload.values())))
+    if granularity == 'DAY' and level == 'ADVERTISER':
+        rows = []
+        for key, value in payload.items():
+            try:
+                day = date.fromisoformat(key)
+                if day.isoformat() != key or not since <= day <= until:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ExportError('Invalid daily report envelope date.') from None
+            if not isinstance(value, list) or len(value) != 1 or not isinstance(value[0], dict):
+                raise ExportError('Invalid daily report envelope rows.')
+            row = {k.strip().upper(): v for k, v in value[0].items()}
+            if len(row) != len(value[0]):
+                raise ExportError('Duplicate report column.')
+            if any(k in row and row[k] != key for k in ('DATE', 'DAY')):
+                raise ExportError('Inconsistent daily report date.')
+            if 'ADVERTISER_ID' in row and str(row['ADVERTISER_ID']) != account_id:
+                raise ExportError('Inconsistent report entity ID.')
+            missing = set(METRICS) - row.keys()
+            for metric in sorted(METRICS):
+                if metric in missing:
+                    report('Daily metric omitted: ' + metric)
+            # The sparse daily response may omit metrics without values.
+            if not (set(METRICS) & row.keys()):
+                raise ExportError('Daily report contains no requested metrics.')
+            for metric in missing:
+                row[metric] = 0
+            row['DATE'] = key
+            rows.append(row)
+        report('Date-keyed daily report envelope recognized.')
+        return rows
     if numeric_keys and (level == 'PIN_PROMOTION' or set(payload) == {account_id}):
         rows = []
         for entity, value in payload.items():
@@ -310,7 +341,7 @@ def unwrap_report_rows(payload, account_id, level):
     raise ExportError('Unexpected report JSON structure.')
 
 
-def download_report(session, url, token, account_id, level):
+def download_report(session, url, token, account_id, level, granularity, since, until):
     # Signed download URL is separate from the fixed Pinterest API endpoint.
     # Never attach OAuth credentials, never follow redirects or log the URL.
     if not isinstance(url, str) or token in unquote(url):
@@ -328,7 +359,7 @@ def download_report(session, url, token, account_id, level):
         payload = response.json()
     except ValueError:
         raise ExportError('Invalid report JSON.') from None
-    payload = unwrap_report_rows(payload, account_id, level)
+    payload = unwrap_report_rows(payload, account_id, level, granularity, since, until)
     if not all(isinstance(row, dict) for row in payload):
         raise ExportError('Invalid report JSON row.')
     rows = []
@@ -366,7 +397,7 @@ def fetch_pinterest_report(session, account_id, token, since, until, level, gran
         status = result.get('report_status')
         if status == 'FINISHED':
             report('Pinterest report download.')
-            rows = download_report(session, result.get('url'), token, account_id, level)
+            rows = download_report(session, result.get('url'), token, account_id, level, granularity, since, until)
             report(f'JSON data row count: {len(rows)}')
             required = set(columns) | ({'DATE'} if granularity == 'DAY' else set())
             if rows:
