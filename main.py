@@ -658,6 +658,7 @@ def sort_rows(rows):
 
 def main():
     report('=== Start Pinterest Export ===')
+    report('Build: pinterest-daily-v2')
     p, account_id, sheet_id, google = load_secret()
     book = connect_spreadsheet(sheet_id, google)
     lease = acquire_lease(book, DEFAULT_WORKSHEET_NAME)
