@@ -1,8 +1,6 @@
 import base64
-import csv
 import hashlib
 import http.client
-import io
 import json
 import logging
 import math
@@ -240,25 +238,24 @@ def download_report(session, url, token):
     with new_session() as download_session:
         response = request(download_session, 'GET', url)
     try:
-        reader = csv.DictReader(io.StringIO(response.content.decode('utf-8-sig'), newline=''))
-        if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
-            raise ValueError
-        # CSV column labels are expected to be API column names.
-        fields = [name.strip().upper() for name in reader.fieldnames]
-        if len(set(fields)) != len(fields):
-            raise ValueError
-        rows = []
-        for row in reader:
-            if None in row or any(value is None for value in row.values()):
-                raise ValueError
-            rows.append({key.strip().upper(): value for key, value in row.items()})
-        if 'DATE' not in fields and 'DAY' in fields:
-            fields.append('DATE')
-            for row in rows:
-                row['DATE'] = row['DAY']
-        return fields, rows
-    except (UnicodeError, csv.Error, ValueError):
-        raise ExportError('Invalid report CSV.') from None
+        payload = response.json()
+    except ValueError:
+        raise ExportError('Invalid report JSON.') from None
+    # Accept only an explicit array, never infer an empty report from a missing key.
+    if not isinstance(payload, list):
+        report('Report JSON root: object.' if isinstance(payload, dict) else 'Report JSON root: unsupported.')
+        raise ExportError('Unexpected report JSON structure.')
+    if not all(isinstance(row, dict) for row in payload):
+        raise ExportError('Invalid report JSON row.')
+    rows = []
+    for row in payload:
+        normalized = {key.strip().upper(): value for key, value in row.items()}
+        if len(normalized) != len(row):
+            raise ExportError('Duplicate report column.')
+        if 'DATE' not in normalized and 'DAY' in normalized:
+            normalized['DATE'] = normalized['DAY']
+        rows.append(normalized)
+    return rows
 
 
 def fetch_pinterest_report(session, account_id, token, since, until, level, granularity):
@@ -269,7 +266,7 @@ def fetch_pinterest_report(session, account_id, token, since, until, level, gran
             'level': level, 'granularity': granularity, 'columns': columns,
             'click_window_days': 7, 'view_window_days': 1, 'engagement_window_days': 0,
             'conversion_report_time': 'TIME_OF_CONVERSION',
-            'reporting_timezone': 'PINTEREST_TIME_ZONE', 'report_format': 'CSV'}
+            'reporting_timezone': 'PINTEREST_TIME_ZONE', 'report_format': 'JSON'}
     report('Pinterest report creation: ' + ('ad' if level == 'PIN_PROMOTION' else 'day' if granularity == 'DAY' else 'month') + f' / {since.isoformat()} to {until.isoformat()}')
     created = json_response(request(session, 'POST', endpoint, headers=headers, json=body))
     report('Pinterest report creation succeeded.')
@@ -285,20 +282,15 @@ def fetch_pinterest_report(session, account_id, token, since, until, level, gran
         status = result.get('report_status')
         if status == 'FINISHED':
             report('Pinterest report download.')
-            fields, rows = download_report(session, result.get('url'), token)
+            rows = download_report(session, result.get('url'), token)
+            report(f'JSON data row count: {len(rows)}')
             required = set(columns) | ({'DATE'} if granularity == 'DAY' else set())
-            if not required.issubset(fields):
-                # Only names defined in this source are eligible for diagnostics.
-                # Never log CSV headers or cell values supplied by the API.
-                known = set(METRICS + AD_FIELDS + ['DATE', 'DAY'])
-                for column in sorted(required):
-                    report('Expected column: ' + column + (' / present' if column in fields else ' / missing'))
-                report(f'CSV column count: {len(fields)}')
-                report(f'CSV unrecognized column count: {sum(field not in known for field in fields)}')
-                report(f'CSV data row count: {len(rows)}')
-                raise ExportError('Report omitted requested columns.')
-            if any(None in row or any(value is None for value in row.values()) for row in rows):
-                raise ExportError('Invalid report CSV row.')
+            if rows:
+                missing = {column for column in required if any(column not in row for row in rows)}
+                if missing:
+                    for column in sorted(required):
+                        report('Expected column: ' + column + (' / missing' if column in missing else ' / present'))
+                    raise ExportError('Report omitted requested columns.')
             return rows
         if status not in ('IN_PROGRESS', 'PENDING', 'RUNNING'):
             raise ExportError('Report generation failed.')
