@@ -24,14 +24,15 @@ from google.auth.transport.requests import Request
 # ============================================================
 PINTEREST_API = 'https://api.pinterest.com/v5'
 JST = ZoneInfo('Asia/Tokyo')
-DEFAULT_WORKSHEET_NAME = 'gitreport'
+DEFAULT_WORKSHEET_NAME = 'gitreport'  # Existing config and shared lock namespace
+WORKSHEET_PREFIX = 'Pinterest_row_'
 MEDIA = 'Pinterestアド'
 GOOGLE_SHEETS_EPOCH = date(1899, 12, 30)
 METRICS = ['TOTAL_IMPRESSION', 'TOTAL_CLICKTHROUGH', 'SPEND_IN_DOLLAR',
            'TOTAL_ADD_TO_CART', 'TOTAL_CHECKOUT', 'TOTAL_CHECKOUT_VALUE_IN_MICRO_DOLLAR']
 AD_FIELDS = ['CAMPAIGN_NAME', 'AD_GROUP_NAME', 'PIN_PROMOTION_NAME']
 HEADERS = ['media', 'scope', 'month', 'day', 'campaign_name', 'adset_name', 'ad_name',
-           'impression', 'click', 'spend', 'add_to_cart', 'purchase', 'sales']
+           'impressions', 'pin_clicks', 'spend', 'add_to_cart', 'purchase', 'sales']
 LEASE_SECONDS = 3600
 RUN_STARTED = datetime.now(JST)
 _LOG_FD = None
@@ -209,12 +210,34 @@ def build_month_ranges(first_month, last_month, yesterday):
     return ranges
 
 
+def target_months(today=None):
+    today = today or RUN_STARTED.date()
+    current = today.replace(day=1)
+    previous = add_months(current, -1)
+    return [previous] if today.day == 1 else [current, previous]
+
+
 def get_target_date_ranges(today=None):
-    yesterday = (today or RUN_STARTED.date()) - timedelta(days=1)
-    latest = yesterday.replace(day=1)
-    seven = build_month_ranges(add_months(latest, -6), latest, yesterday)
-    two = build_month_ranges(add_months(latest, -1), latest, yesterday)
-    return seven, two, two[0]['since'], yesterday
+    today = today or RUN_STARTED.date()
+    yesterday = today - timedelta(days=1)
+    targets = target_months(today)
+    latest, oldest = max(targets), min(targets)
+    monthly = build_month_ranges(add_months(oldest, -6), latest, yesterday)
+    detailed = build_month_ranges(add_months(oldest, -1), latest, yesterday)
+    return monthly, detailed, detailed[0]['since'], yesterday
+
+
+def split_reports(rows, today=None):
+    outputs = {}
+    for month in target_months(today):
+        upper = date_to_sheet_serial(month)
+        lower_month = date_to_sheet_serial(add_months(month, -6))
+        lower_detail = date_to_sheet_serial(add_months(month, -1))
+        selected = [row for row in rows
+                    if (lower_month if row[1] == 'month' else lower_detail)
+                    <= row[2] <= upper]
+        outputs[WORKSHEET_PREFIX + month.strftime('%y%m')] = sort_rows(selected)
+    return outputs
 
 
 def date_to_sheet_serial(value):
@@ -541,7 +564,7 @@ def previous_report_height(book, title, new_height, column_count):
     return height
 
 
-def write_to_sheet(book, title, rows, lease):
+def write_to_sheets(book, outputs, lease):
     state = sheet_state(book)
     names = range_names(state)
     if names.get(lease["name"]) != lease["id"]:
@@ -558,49 +581,54 @@ def write_to_sheet(book, title, rows, lease):
         saved_token = range_id.removeprefix("receipt_")
         if name == lease["receipt_prefix"] + saved_token and lease_time(saved_token) < cutoff:
             ops.append(delete_range(range_id))
-    props = next((s["properties"] for s in state["sheets"]
-                  if s["properties"]["title"] == title), None)
-    output = [HEADERS, *rows]
-    if props is None:
-        sheet_id = secrets.randbelow(2**31 - 1) + 1
-        height = len(output)
-        ops.append({"addSheet": {"properties": {
-            "sheetId": sheet_id, "title": title,
-            "gridProperties": {"rowCount": max(1000, len(rows) + 100), "columnCount": len(HEADERS)},
-        }}})
-    else:
-        sheet_id = props["sheetId"]
-        grid = props["gridProperties"]
-        height = max(len(output), previous_report_height(book, title, len(output), grid["columnCount"]))
-        for dimension, current, needed in (("ROWS", grid["rowCount"], max(height, 100)),
-                                            ("COLUMNS", grid["columnCount"], len(HEADERS))):
-            if needed > current:
-                ops.append({"appendDimension": {"sheetId": sheet_id, "dimension": dimension,
-                                                "length": needed - current}})
-    # updateCells with an explicit range clears only surplus values in the old report.
-    cell_rows = []
-    for row in output:
-        cells = []
-        for value in row:
-            field = "numberValue" if isinstance(value, (int, float)) else "stringValue"
-            cells.append({"userEnteredValue": {field: value}})
-        cell_rows.append({"values": cells})
-    ops.append({"updateCells": {
-        "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": height,
-                  "startColumnIndex": 0, "endColumnIndex": len(HEADERS)},
-        "rows": cell_rows, "fields": "userEnteredValue",
-    }})
-    if rows:
-        ops.append({"repeatCell": {
-            "range": {"sheetId": sheet_id, "startRowIndex": 1, "endRowIndex": len(output),
-                      "startColumnIndex": 2, "endColumnIndex": 4},
-            "cell": {"userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy-mm-dd"}}},
-            "fields": "userEnteredFormat.numberFormat",
+    used_ids = {s["properties"]["sheetId"] for s in state["sheets"]}
+    for title, rows in outputs.items():
+        props = next((s["properties"] for s in state["sheets"]
+                      if s["properties"]["title"] == title), None)
+        output = [HEADERS, *rows]
+        if props is None:
+            sheet_id = secrets.randbelow(2**31 - 1) + 1
+            while sheet_id in used_ids:
+                sheet_id = secrets.randbelow(2**31 - 1) + 1
+            used_ids.add(sheet_id)
+            height = len(output)
+            ops.append({"addSheet": {"properties": {
+                "sheetId": sheet_id, "title": title,
+                "gridProperties": {"rowCount": max(1000, len(rows) + 100), "columnCount": len(HEADERS)},
+            }}})
+        else:
+            sheet_id = props["sheetId"]
+            grid = props["gridProperties"]
+            height = max(len(output), previous_report_height(book, title, len(output), grid["columnCount"]))
+            for dimension, current, needed in (("ROWS", grid["rowCount"], max(height, 100)),
+                                                ("COLUMNS", grid["columnCount"], len(HEADERS))):
+                if needed > current:
+                    ops.append({"appendDimension": {"sheetId": sheet_id, "dimension": dimension,
+                                                    "length": needed - current}})
+        # updateCells with an explicit range clears only surplus values in the old report.
+        cell_rows = []
+        for row in output:
+            cells = []
+            for value in row:
+                field = "numberValue" if isinstance(value, (int, float)) else "stringValue"
+                cells.append({"userEnteredValue": {field: value}})
+            cell_rows.append({"values": cells})
+        ops.append({"updateCells": {
+            "range": {"sheetId": sheet_id, "startRowIndex": 0, "endRowIndex": height,
+                      "startColumnIndex": 0, "endColumnIndex": len(HEADERS)},
+            "rows": cell_rows, "fields": "userEnteredValue",
         }})
-    ops.append({"updateSheetProperties": {
-        "properties": {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}},
-        "fields": "gridProperties.frozenRowCount",
-    }})
+        if rows:
+            ops.append({"repeatCell": {
+                "range": {"sheetId": sheet_id, "startRowIndex": 1, "endRowIndex": len(output),
+                          "startColumnIndex": 2, "endColumnIndex": 4},
+                "cell": {"userEnteredFormat": {"numberFormat": {"type": "DATE", "pattern": "yyyy-mm-dd"}}},
+                "fields": "userEnteredFormat.numberFormat",
+            }})
+        ops.append({"updateSheetProperties": {
+            "properties": {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}},
+            "fields": "gridProperties.frozenRowCount",
+        }})
     try:
         book.batch_update({"requests": ops})
     except Exception:
@@ -633,11 +661,12 @@ def main():
         with new_session() as session:
             token = get_access_token(p, google, session)
             rows = fetch_pinterest_rows(session, account_id, token, *get_target_date_ranges())
-        write_to_sheet(book, DEFAULT_WORKSHEET_NAME, sort_rows(rows), lease)
+        outputs = split_reports(rows)
+        write_to_sheets(book, outputs, lease)
     except Exception:
         release_lease(book, lease)
         raise
-    report(f'Total rows written: {len(rows)}')
+    report(f'Total rows written: {sum(len(items) for items in outputs.values())}')
     report('=== Completed ===')
 
 
