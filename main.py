@@ -223,6 +223,17 @@ def date_to_sheet_serial(value):
 # ============================================================
 # Pinterest 非同期レポート
 # ============================================================
+def parse_report_day(value):
+    # Accept only explicit calendar dates or midnight ISO timestamps.
+    if not isinstance(value, str):
+        raise ValueError
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return date.fromisoformat(value)
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ]00:00:00(?:\.0{1,9})?(?:Z|\+00:00|\+0000)?", value):
+        return date.fromisoformat(value[:10])
+    raise ValueError
+
+
 def unwrap_report_rows(payload, account_id, level, granularity, since, until):
     # Never print arbitrary keys or values from a remote report.
     if isinstance(payload, list):
@@ -294,18 +305,24 @@ def unwrap_report_rows(payload, account_id, level, granularity, since, until):
         rows = []
         for key, value in payload.items():
             try:
-                day = date.fromisoformat(key)
-                if day.isoformat() != key or not since <= day <= until:
-                    raise ValueError
+                day = parse_report_day(key)
             except (TypeError, ValueError):
+                report('Daily key begins with ISO date: ' + ('yes' if re.match(r'^[0-9]{4}-[0-9]{2}-[0-9]{2}', key) else 'no'))
+                report('Daily key length: ' + str(len(key)))
+                report('Daily key format: ' + ''.join('D' if c.isascii() and c.isdigit() else c if c in '-/: .TZ+_' else 'X' for c in key[:64]))
                 raise ExportError('Invalid daily report envelope date.') from None
+            if not since <= day <= until:
+                raise ExportError('Daily report envelope date outside requested period.')
             if not isinstance(value, list) or len(value) != 1 or not isinstance(value[0], dict):
                 raise ExportError('Invalid daily report envelope rows.')
             row = {k.strip().upper(): v for k, v in value[0].items()}
             if len(row) != len(value[0]):
                 raise ExportError('Duplicate report column.')
-            if any(k in row and row[k] != key for k in ('DATE', 'DAY')):
-                raise ExportError('Inconsistent daily report date.')
+            try:
+                if any(k in row and parse_report_day(row[k]) != day for k in ('DATE', 'DAY')):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ExportError('Inconsistent daily report date.') from None
             if 'ADVERTISER_ID' in row and str(row['ADVERTISER_ID']) != account_id:
                 raise ExportError('Inconsistent report entity ID.')
             missing = set(METRICS) - row.keys()
@@ -317,7 +334,9 @@ def unwrap_report_rows(payload, account_id, level, granularity, since, until):
                 raise ExportError('Daily report contains no requested metrics.')
             for metric in missing:
                 row[metric] = 0
-            row['DATE'] = key
+            row['DATE'] = day.isoformat()
+            if 'DAY' in row:
+                row['DAY'] = day.isoformat()
             rows.append(row)
         report('Date-keyed daily report envelope recognized.')
         return rows
@@ -658,7 +677,7 @@ def sort_rows(rows):
 
 def main():
     report('=== Start Pinterest Export ===')
-    report('Build: pinterest-daily-v2')
+    report('Build: pinterest-daily-v3')
     p, account_id, sheet_id, google = load_secret()
     book = connect_spreadsheet(sheet_id, google)
     lease = acquire_lease(book, DEFAULT_WORKSHEET_NAME)
