@@ -270,17 +270,21 @@ def fetch_pinterest_report(session, account_id, token, since, until, level, gran
             'click_window_days': 7, 'view_window_days': 1, 'engagement_window_days': 0,
             'conversion_report_time': 'TIME_OF_CONVERSION',
             'reporting_timezone': 'AD_ACCOUNT_TIME_ZONE', 'report_format': 'CSV'}
+    report('Pinterest report creation: ' + ('ad' if level == 'PIN_PROMOTION' else 'day' if granularity == 'DAY' else 'month') + f' / {since.isoformat()} to {until.isoformat()}')
     created = json_response(request(session, 'POST', endpoint, headers=headers, json=body))
+    report('Pinterest report creation succeeded.')
     if not isinstance(created, dict):
         raise ExportError('Invalid report creation response.')
     cursor = reject_credential_cursor(created.get('token'), [token])
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
+        report('Pinterest report status check.')
         result = json_response(request(session, 'GET', endpoint, headers=headers, params={'token': cursor}))
         if not isinstance(result, dict):
             raise ExportError('Invalid report status response.')
         status = result.get('report_status')
         if status == 'FINISHED':
+            report('Pinterest report download.')
             fields, rows = download_report(session, result.get('url'), token)
             required = set(columns) | ({'DATE'} if granularity == 'DAY' else set())
             if not required.issubset(fields):
@@ -548,6 +552,12 @@ def main():
     try:
         with new_session() as session:
             token = get_access_token(p, google, session)
+            report('Pinterest ad account timezone check.')
+            account = json_response(request(session, 'GET', f'{PINTEREST_API}/ad_accounts/{account_id}', headers={'Authorization': f'Bearer {token}'}))
+            if not isinstance(account, dict):
+                raise ExportError('Invalid Pinterest ad account response.')
+            timezone = account.get('time_zone')
+            report('Ad account timezone configured.' if isinstance(timezone, str) and timezone.strip() else 'Ad account timezone missing or not returned.')
             rows = fetch_pinterest_rows(session, account_id, token, *get_target_date_ranges())
         write_to_sheet(book, DEFAULT_WORKSHEET_NAME, sort_rows(rows), lease)
     except Exception:
