@@ -269,7 +269,7 @@ def fetch_pinterest_report(session, account_id, token, since, until, level, gran
             'level': level, 'granularity': granularity, 'columns': columns,
             'click_window_days': 7, 'view_window_days': 1, 'engagement_window_days': 0,
             'conversion_report_time': 'TIME_OF_CONVERSION',
-            'reporting_timezone': 'AD_ACCOUNT_TIME_ZONE', 'report_format': 'CSV'}
+            'reporting_timezone': 'PINTEREST_TIME_ZONE', 'report_format': 'CSV'}
     report('Pinterest report creation: ' + ('ad' if level == 'PIN_PROMOTION' else 'day' if granularity == 'DAY' else 'month') + f' / {since.isoformat()} to {until.isoformat()}')
     created = json_response(request(session, 'POST', endpoint, headers=headers, json=body))
     report('Pinterest report creation succeeded.')
